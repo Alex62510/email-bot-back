@@ -3,140 +3,138 @@ import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import fs from 'fs';
 import mammoth from 'mammoth';
-import dotenv from 'dotenv';
 import { extractNeededInfo } from './parser.js';
 
-dotenv.config();
+const botInstances = new Map();
+// Структура: botInstances.set(userId, { imap, interval, pendingMail })
 
-let imap;
-let interval;
-let _pendingMail = null;
-let currentCreds = null;
+// --- Создание и запуск бота для конкретного пользователя ---
+export function startBot(credentials, userId) {
+    if (botInstances.has(userId)) return botInstances.get(userId); // Уже запущен
 
-export function startBot(creds) {
-    if (imap) return;
-    currentCreds = creds;
-
-    imap = new Imap({
-        user: creds.email,
-        password: creds.password,
+    const imap = new Imap({
+        user: credentials.email,
+        password: credentials.password,
         host: process.env.IMAP_HOST,
         port: process.env.IMAP_PORT,
         tls: true
     });
 
+    let interval;
+    let _pendingMail = null;
+
+    function openInbox(cb) {
+        imap.openBox('INBOX', false, cb);
+    }
+
+    function markAsSeen(uid) {
+        imap.addFlags(uid, '\\Seen', err => {
+            if (err) console.error('Ошибка при пометке письма как прочитанного:', err);
+            else console.log(`✅ Письмо ${uid} помечено как прочитанное`);
+        });
+    }
+
+    async function checkMail() {
+        if (_pendingMail) return;
+
+        openInbox(err => {
+            if (err) return console.error('Ошибка открытия INBOX:', err);
+
+            imap.search(['UNSEEN'], (err, results) => {
+                if (err) return console.error('Ошибка поиска писем:', err);
+                if (!results || !results.length) return;
+
+                const f = imap.fetch(results, { bodies: '', struct: true });
+                f.on('message', msg => {
+                    let uid;
+
+                    msg.on('attributes', attrs => uid = attrs.uid);
+
+                    msg.on('body', async stream => {
+                        const parsed = await simpleParser(stream);
+                        for (const att of parsed.attachments || []) {
+                            if (att.filename.endsWith('.docx')) {
+                                fs.writeFileSync('temp.docx', att.content);
+                                const result = await mammoth.extractRawText({ path: 'temp.docx' });
+                                const info = extractNeededInfo(result.value);
+
+                                _pendingMail = { uid, info, attachment: att };
+                                markAsSeen(uid);
+                                console.log(`ℹ️ [${userId}] Найдено письмо, ожидаем подтверждения`);
+                            }
+                        }
+                    });
+                });
+            });
+        });
+    }
+
     imap.once('ready', () => {
-        console.log('📥 IMAP connected as', creds.email);
+        console.log(`📥 IMAP connected as ${credentials.email}`);
         checkMail();
         interval = setInterval(checkMail, 60_000);
     });
 
-    imap.once('error', err => console.error('IMAP error:', err));
+    imap.once('error', err => console.error(`IMAP error [${credentials.email}]:`, err));
     imap.connect();
-}
 
-export function stopBot() {
-    if (imap) {
-        clearInterval(interval);
-        imap.end();
-        imap = null;
-        console.log('🛑 Bot stopped');
-    }
-}
+    // --- Методы бота ---
+    const bot = {
+        stop: () => {
+            clearInterval(interval);
+            imap.end();
+        },
+        getPendingMail: () => _pendingMail,
+        clearPendingMail: () => { _pendingMail = null; },
+        confirmPendingMail: async () => {
+            if (!_pendingMail) return false;
+            const { uid, attachment } = _pendingMail;
 
-export function getPendingMail() {
-    return _pendingMail;
-}
-
-export function clearPendingMail() {
-    _pendingMail = null;
-}
-
-function openInbox(cb) {
-    imap.openBox('INBOX', false, cb);
-}
-
-function markAsSeen(uid) {
-    imap.addFlags(uid, '\\Seen', err => {
-        if (err) console.error('Ошибка при пометке письма как прочитанного:', err);
-        else console.log(`✅ Письмо ${uid} помечено как прочитанное`);
-    });
-}
-
-function checkMail() {
-    if (_pendingMail) return;
-
-    openInbox(err => {
-        if (err) return console.error('Ошибка открытия INBOX:', err);
-
-        imap.search(['UNSEEN', ['FROM', process.env.TARGET_SENDER]], (err, results) => {
-            if (err) return console.error('Ошибка поиска писем:', err);
-            if (!results || !results.length) return;
-
-            const f = imap.fetch(results, { bodies: '', struct: true });
-            f.on('message', msg => {
-                let uid;
-
-                msg.on('attributes', attrs => uid = attrs.uid);
-
-                msg.on('body', async (stream) => {
-                    const parsed = await simpleParser(stream);
-                    for (const att of parsed.attachments || []) {
-                        if (att.filename.endsWith('.docx')) {
-                            fs.writeFileSync('temp.docx', att.content);
-                            const result = await mammoth.extractRawText({ path: 'temp.docx' });
-                            const info = extractNeededInfo(result.value);
-
-                            _pendingMail = { uid, info, attachment: att };
-                            markAsSeen(uid);
-                            console.log('ℹ️ Найдено письмо, ожидаем подтверждения');
-                        }
-                    }
-                });
+            // Отправка письма
+            const transporter = nodemailer.createTransport({
+                host: process.env.SMTP_HOST,
+                port: process.env.SMTP_PORT,
+                secure: true,
+                auth: { user: credentials.email, pass: credentials.password }
             });
-        });
-    });
-}
 
-export async function sendReply(info, attachment) {
-    const transporter = nodemailer.createTransport({
-        host: process.env.SMTP_HOST,
-        port: process.env.SMTP_PORT,
-        secure: true,
-        auth: {
-            user: currentCreds.email,
-            pass: currentCreds.password
+            await transporter.sendMail({
+                from: credentials.email,
+                to: credentials.email, // можно изменить на TARGET_SENDER
+                subject: 'Ответ на письмо',
+                text: 'Письмо подписываю',
+                attachments: [
+                    {
+                        filename: attachment.filename,
+                        content: Buffer.isBuffer(attachment.content)
+                            ? attachment.content
+                            : Buffer.from(attachment.content)
+                    }
+                ]
+            });
+
+            markAsSeen(uid);
+            _pendingMail = null;
+            return true;
         }
-    });
+    };
 
-    await transporter.sendMail({
-        from: currentCreds.email,
-        to: process.env.TARGET_SENDER,
-        subject: 'Ответ на ваше письмо',
-        text: info,
-        attachments: [
-            {
-                filename: attachment.filename,
-                content: Buffer.isBuffer(attachment.content)
-                    ? attachment.content
-                    : Buffer.from(attachment.content)
-            }
-        ]
-    });
-
-    console.log('📤 Ответ отправлен');
+    botInstances.set(userId, bot);
+    return bot;
 }
 
-export async function confirmPendingMail() {
-    const pending = getPendingMail();
-    if (!pending) return false;
-
-    const { uid, attachment } = pending;
-
-    await sendReply("Отчет подписываю", attachment);
-    markAsSeen(uid);
-    clearPendingMail();
-    return true;
+// --- Остановить конкретного бота ---
+export function stopBotByUser(userId) {
+    const bot = botInstances.get(userId);
+    if (!bot) return;
+    bot.stop();
+    botInstances.delete(userId);
 }
+
+// --- Получить бота ---
+export function getBot(userId) {
+    return botInstances.get(userId);
+}
+
 
 

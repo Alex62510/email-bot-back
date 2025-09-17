@@ -3,7 +3,11 @@ import cors from 'cors';
 import bodyParser from 'body-parser';
 import fs from 'fs';
 import dotenv from 'dotenv';
-import { startBot, stopBot, getPendingMail, clearPendingMail, confirmPendingMail } from './bot.js';
+import {
+    startBot,
+    stopBotByUser,
+    getBot
+} from './bot.js';
 
 dotenv.config();
 const app = express();
@@ -12,63 +16,95 @@ app.use(bodyParser.json());
 
 const CREDENTIALS_FILE = './credentials.json';
 
-// --- Загружаем креды ---
-let credentials;
+// --- Загружаем креды всех пользователей ---
+let allCredentials = {};
 if (fs.existsSync(CREDENTIALS_FILE)) {
-    credentials = JSON.parse(fs.readFileSync(CREDENTIALS_FILE, 'utf8'));
-} else {
-    credentials = {
-        email: process.env.IMAP_USER,
-        password: process.env.IMAP_PASS
-    };
+    allCredentials = JSON.parse(fs.readFileSync(CREDENTIALS_FILE, 'utf8'));
 }
 
 // --- API ---
-app.get('/start', (req, res) => {
-    stopBot();
-    startBot(credentials);
-    res.send('Бот запущен');
+// Старт бота для конкретного userId
+app.post('/start', (req, res) => {
+    const { userId } = req.body;
+    if (!userId || !allCredentials[userId]) {
+        return res.status(400).send('Не указан userId или нет сохранённых кредов');
+    }
+    startBot(allCredentials[userId], userId);
+    res.send(`Бот запущен для ${userId}`);
 });
 
-app.get('/stop', (req, res) => {
-    stopBot();
-    res.send('Бот остановлен');
+// Стоп бота для userId
+app.post('/stop', (req, res) => {
+    const { userId } = req.body;
+    if (!userId) return res.status(400).send('Не указан userId');
+
+    stopBotByUser(userId);
+    res.send(`Бот остановлен для ${userId}`);
 });
 
+// Получить pending mail для userId
 app.get('/pending', (req, res) => {
-    const pending = getPendingMail();
+    const userId = req.query.userId;
+    if (!userId) return res.status(400).send('Не указан userId');
+
+    const bot = getBot(userId);
+    if (!bot) return res.json({});
+
+    const pending = bot.getPendingMail();
     res.json(pending ? { info: pending.info } : {});
 });
 
-app.get('/confirm', async (req, res) => {
-    await confirmPendingMail();
+// Подтверждение письма для userId
+app.post('/confirm', async (req, res) => {
+    const { userId } = req.body;
+    if (!userId) return res.status(400).send('Не указан userId');
+
+    const bot = getBot(userId);
+    if (!bot) return res.status(400).send('Бот не запущен для этого userId');
+
+    await bot.confirmPendingMail();
     res.send('Подтверждено');
 });
 
-app.get('/cancel', (req, res) => {
-    clearPendingMail();
+// Отмена письма для userId
+app.post('/cancel', (req, res) => {
+    const { userId } = req.body;
+    if (!userId) return res.status(400).send('Не указан userId');
+
+    const bot = getBot(userId);
+    if (!bot) return res.status(400).send('Бот не запущен для этого userId');
+
+    bot.clearPendingMail();
     res.send('Отменено');
 });
 
+// Получить credentials конкретного userId
 app.get('/credentials', (req, res) => {
-    res.json({ email: credentials.email });
+    const userId = req.query.userId;
+    if (!userId) return res.status(400).send('Не указан userId');
+
+    const creds = allCredentials[userId];
+    if (!creds) return res.status(404).send('Нет сохранённых кредов');
+
+    res.json({ email: creds.email });
 });
 
+// Добавление/обновление credentials для userId
 app.post('/credentials', (req, res) => {
-    const { email, password } = req.body;
-    if (!email || !password) return res.status(400).send('Нужен email и пароль');
+    const { userId, email, password } = req.body;
+    if (!userId || !email || !password) return res.status(400).send('Нужны userId, email и пароль');
 
-    credentials = { email, password };
+    allCredentials[userId] = { email, password };
+    fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(allCredentials, null, 2));
 
-    // 💾 Сохраняем новые креды в файл
-    fs.writeFileSync(CREDENTIALS_FILE, JSON.stringify(credentials));
+    // Перезапуск бота если он уже был запущен
+    stopBotByUser(userId);
+    startBot(allCredentials[userId], userId);
 
-    stopBot();
-    startBot(credentials);
-    res.send('Креды обновлены и бот перезапущен');
+    res.send(`Креды обновлены и бот перезапущен для ${userId}`);
 });
 
 app.listen(3000, () => {
-    console.log('🚀 Server running at http://localhost:3000');
-    console.log(`📥 IMAP connected as ${credentials.email}`);
+    console.log('🚀 Server running ');
 });
+
